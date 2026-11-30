@@ -2,7 +2,13 @@ import express from 'express';
 import QRCode from 'qrcode';
 import pino from 'pino';
 import fs from 'fs';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import * as baileys from '@whiskeysockets/baileys';
+
+const { useMultiFileAuthState, DisconnectReason } = baileys;
+const makeWASocket =
+  typeof baileys.default === 'function' ? baileys.default
+  : typeof baileys.default?.default === 'function' ? baileys.default.default
+  : baileys.makeWASocket;
 
 const API_KEY = process.env.API_KEY;
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
