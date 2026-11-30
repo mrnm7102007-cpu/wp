@@ -4,47 +4,81 @@ import pino from 'pino';
 import fs from 'fs';
 import * as baileys from '@whiskeysockets/baileys';
 
-const { useMultiFileAuthState, DisconnectReason } = baileys;
+const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = baileys;
 const makeWASocket =
   typeof baileys.default === 'function' ? baileys.default
   : typeof baileys.default?.default === 'function' ? baileys.default.default
   : baileys.makeWASocket;
 
 const API_KEY = process.env.API_KEY;
-const AUTH_DIR = process.env.AUTH_DIR || './auth';
-let sock, qr, connected = false;
+
+// Use AUTH_DIR if it's writable, otherwise fall back to ./auth (e.g. when no disk is attached)
+let AUTH_DIR = process.env.AUTH_DIR || './auth';
+try { fs.mkdirSync(AUTH_DIR, { recursive: true }); }
+catch {
+  console.log(`Cannot write to ${AUTH_DIR}, using ./auth instead`);
+  AUTH_DIR = './auth';
+  fs.mkdirSync(AUTH_DIR, { recursive: true });
+}
+
+let sock, qr, connected = false, info = 'starting';
 
 async function connect() {
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  sock = makeWASocket({ auth: state, logger: pino({ level: 'silent' }) });
-  sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr: newQr }) => {
-    if (newQr) qr = newQr;
-    if (connection === 'open') { connected = true; qr = null; console.log('Connected'); }
-    if (connection === 'close') {
-      connected = false;
-      if (lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut) {
-        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    let version;
+    try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
+
+    sock = makeWASocket({
+      auth: state,
+      version,
+      logger: pino({ level: 'silent' }),
+      browser: ['WhatsApp API', 'Chrome', '1.0.0'],
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('connection.update', ({ connection, lastDisconnect, qr: newQr }) => {
+      if (newQr) { qr = newQr; info = 'qr ready'; console.log('QR ready'); }
+      if (connection === 'open') { connected = true; qr = null; info = 'connected'; console.log('Connected'); }
+      if (connection === 'close') {
+        connected = false;
+        const code = lastDisconnect?.error?.output?.statusCode;
+        info = `closed (code ${code}), retrying...`;
+        console.log(info, lastDisconnect?.error?.message);
+        if (code === DisconnectReason.loggedOut) {
+          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          fs.mkdirSync(AUTH_DIR, { recursive: true });
+        }
+        setTimeout(connect, 3000);
       }
-      setTimeout(connect, 3000);
-    }
-  });
+    });
+  } catch (e) {
+    info = 'error: ' + e.message;
+    console.log(e);
+    setTimeout(connect, 5000);
+  }
 }
 
 const app = express();
 app.use(express.json());
+
+// Public endpoints (no key): / and /ping
+app.get('/', (_, res) => res.send(connected ? 'Connected' : 'Not connected'));
+app.get('/ping', (_, res) => res.send('ok'));
+
+// Everything below needs the API key
 app.use((req, res, next) => {
-  if (req.path === '/') return next();
   if ((req.get('x-api-key') || req.query.key) !== API_KEY) return res.status(401).send('Wrong API key');
   next();
 });
 
-app.get('/', (_, res) => res.send(connected ? 'Connected' : 'Not connected'));
-
 app.get('/qr', async (_, res) => {
   if (connected) return res.send('Already connected ✅');
-  if (!qr) return res.send('Wait a few seconds and refresh...');
-  res.send(`<meta http-equiv="refresh" content="20"><img src="${await QRCode.toDataURL(qr)}" width="300">`);
+  if (!qr) return res.send(`<meta http-equiv="refresh" content="5">Waiting for QR... Status: ${info}`);
+  res.send(`<meta http-equiv="refresh" content="15">
+    <body style="font-family:sans-serif;text-align:center">
+    <h3>WhatsApp → Linked devices → Link a device</h3>
+    <img src="${await QRCode.toDataURL(qr)}" width="300"></body>`);
 });
 
 app.post('/send', (req, res) => {
@@ -61,5 +95,6 @@ app.post('/send', (req, res) => {
   })();
 });
 
+process.on('unhandledRejection', (e) => console.log('Unhandled:', e));
 app.listen(process.env.PORT || 3000);
 connect();
